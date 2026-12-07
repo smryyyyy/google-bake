@@ -8,27 +8,7 @@ export const STATE_KEY = 'copyFixEnabled';
 // 旧状态键名，只在一次性迁移里出现
 export const LEGACY_STATE_KEY = 'enabled';
 
-// 主图标：回退箭头（四个尺寸）
-export const ICON_MAIN = {
-  16: 'icons/icon-16.png',
-  32: 'icons/icon-32.png',
-  48: 'icons/icon-48.png',
-  128: 'icons/icon-128.png'
-};
-
-// 保留的旧两套鼠标指针图标（存档备用，主图标不再随开关切换）
-export const ICON_OFF = {
-  16: 'icons/icon-off-16.png',
-  32: 'icons/icon-off-32.png',
-  48: 'icons/icon-off-48.png',
-  128: 'icons/icon-off-128.png'
-};
-export const ICON_ON = {
-  16: 'icons/icon-on-16.png',
-  32: 'icons/icon-on-32.png',
-  48: 'icons/icon-on-48.png',
-  128: 'icons/icon-on-128.png'
-};
+// 图标路径不再从代码里引用：主图标由 manifest.json 的 icons / action.default_icon 声明
 
 // badge 颜色
 export const BADGE_COLOR_ON = '#2F6FED';    // 复制限制解除：已开启

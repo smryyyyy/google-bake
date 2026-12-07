@@ -1,4 +1,4 @@
-<h1 align="center">恢复关闭标签页 · 复制右键解除 v2.0.0</h1>
+<h1 align="center">恢复关闭标签页 · 复制右键解除 v3.0.0</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?style=flat-square&logo=googlechrome&logoColor=white" alt="Manifest V3">
@@ -32,12 +32,22 @@
 
 ### 复制 / 右键限制解除
 
-content script 用 CSS `user-select: auto` 放开选中文本，在 **capture 阶段**拦截 `contextmenu / copy / cut / paste / select / selectstart / mousedown / dragstart`，并用 `MutationObserver` 持续清理页面写回的 `on*` 内联事件属性。效果：
+分两个 world 协作：
+
+- **MAIN world**（`src/content/unblock-main.js`）—— 核心解除。覆写 `Event.prototype.preventDefault` 与 `returnValue` setter，让它们对 `contextmenu / copy / cut / paste / select / selectstart / mousedown / dragstart` 静默失效。**网站自己的 handler 照常执行**，只是阻止不了浏览器默认行为
+- **ISOLATED world**（`src/content/copy-rightclick.js`）—— 注入 `user-select: auto !important` 样式覆盖 CSS 层面的禁选中，并用 `MutationObserver` 持续清理页面写回的 `on*` 内联事件属性
+
+效果：
 
 - 解除网页的复制限制，可以自由选中并复制文本
 - 恢复浏览器原生右键菜单
 - 覆盖 iframe 内部内容（`all_frames: true` + `match_about_blank: true`）
 - **开关即时生效**：勾选/取消后立即对所有标签页生效，并自动补注入 content script
+- **不误伤网站功能**：拖拽上传、粘贴进富文本编辑器、滑块、按钮点击全部照常工作
+
+> **为什么不用 capture 阶段拦截**：那种做法（`stopPropagation`）会把事件整个切断 —— 实测 8 类事件上网站自己的 handler **全部收不到事件（8/8）**，拖拽上传、粘贴到编辑器、滑块都会失效。覆写 `preventDefault` 则是「让阻止失效」而不是「让事件消失」，网站功能不受影响。
+>
+> **为什么必须在 MAIN world**：ISOLATED world 有独立的原型链与全局对象，在那里覆写 `Event.prototype` 对页面自己的脚本毫无影响。
 
 ### 右键菜单（只有两项）
 
@@ -79,7 +89,7 @@ cd google-bake
 2. 右上角打开「**开发者模式**」
 3. 点左上角「**加载已解压的扩展程序**」
 4. 选择 `google-bake` **这个目录本身**（不是它的子目录）
-5. 扩展列表里会出现「恢复关闭标签页 · 复制右键解除」（版本 2.0.0）
+5. 扩展列表里会出现「恢复关闭标签页 · 复制右键解除」（版本 3.0.0）
 
 ### 3、从 v1.3.0 升级
 
@@ -162,7 +172,7 @@ python3 scripts/make_icon.py --master /path/to/master.png --out icons
 
 ```bash
 google-bake/
-├── manifest.json                     # MV3 清单（无 default_popup；权限含 contextMenus / sessions）
+├── manifest.json                     # MV3 清单（无 default_popup；两个 content_scripts 分别跑 MAIN / ISOLATED world）
 ├── src/
 │   ├── background/
 │   │   ├── service-worker.js         # 入口：装配各模块、注册顶层监听
@@ -172,16 +182,14 @@ google-bake/
 │   │   ├── restore.js                # sessions 取最近关闭并恢复（含降级路径）
 │   │   └── copy-fix.js               # 复制限制解除：状态切换、补注入、图标标题
 │   ├── content/
-│   │   └── copy-rightclick.js        # 解除复制限制 / 恢复右键菜单
+│   │   ├── unblock-main.js           # MAIN world：覆写 preventDefault，解除事件层面的限制
+│   │   └── copy-rightclick.js        # ISOLATED world：注入 user-select 样式 + 清理 on* 内联属性
 │   └── lib/
 │       └── util.js                   # 常量与小工具
 ├── tests/
 │   └── extension-mock.test.mjs       # mock 版 chrome API 单元测试（不启动 Chrome、不装依赖）
 ├── icons/
-│   ├── icon-16/32/48/128.png         # 主图标（回转箭头）
-│   ├── icon-off-16/32/48/128.png     # 旧两套鼠标指针图标（存档）
-│   ├── icon-on-16/32/48/128.png
-│   └── _backup-20261117/             # 换图标前的旧主图标备份
+│   └── icon-16/32/48/128.png         # 主图标（回转箭头）
 ├── scripts/
 │   ├── make_icon.py                  # 现役：AI 主图 → 多尺寸 PNG（放大居中 / 按尺寸重算圆角）
 │   └── make_icons.py                 # 旧版：纯标准库矢量生成「回退箭头」图标（存档）
@@ -203,7 +211,8 @@ google-bake/
 | `chrome.storage.local` | 开关状态持久化（唯一真相源） |
 | `chrome.scripting` | 开关切换后向已打开标签页补注入 content script |
 | `chrome.action` | 图标角标（badge）与标题 |
-| Content Script + `MutationObserver` | capture 阶段拦截事件 + 持续清理 `on*` 内联属性 |
+| MAIN world Content Script | 覆写 `Event.prototype.preventDefault` / `returnValue`，让阻止默认行为对目标事件失效 |
+| ISOLATED world Content Script + `MutationObserver` | 注入 `user-select` 样式 + 持续清理 `on*` 内联属性 |
 | Node.js 22+（仅测试） | 纯 `node:assert/strict` 手写用例 + mock chrome API，零依赖、不用测试框架 |
 | Python 3 + Pillow / numpy / scipy（仅图标脚本） | 连通域提取、缩放、圆角遮罩 |
 
@@ -228,6 +237,14 @@ Chrome 不会把新版 content script 重新注入到已打开的页面，旧版
 ### 复制限制没被解除
 
 限制解除只覆盖**普通网页**：`chrome://`、`devtools://`、`chrome-extension://` 以及 Chrome 应用商店页面不注入 content script。另外确认菜单里的「复制/右键限制解除」是勾选状态，且角标显示蓝色 `ON`。
+
+### 开了开关后，网页的拖拽上传 / 粘贴 / 滑块坏了
+
+不会。本扩展**不再注册任何事件拦截器** —— 开关开启时网站自己的 handler 全部照常执行，被改变的只有「它们调用的 `preventDefault` 不再生效」。如果你在别的扩展或老版本上遇到过拖拽上传、粘贴进富文本编辑器失效，那正是 capture 阶段 `stopPropagation` 拦截造成的，本实现没有这个问题。
+
+### 开关是关的，但网页的内联限制好像也没了
+
+不会。ISOLATED world 的样式注入与 `on*` 属性清理**只在确认开关开启后才执行**；MAIN world 那边**默认关闭**，要等 ISOLATED 读到真实状态后显式通知才开启。所以「开关关着、网页限制却被解除」这种状态不会出现 —— 即便 ISOLATED 脚本注入失败（sandboxed iframe、标签页正在关闭），该页也只是解除失效，而不是「关不掉」。
 
 ### 恢复的是整个窗口而不是单个标签页
 

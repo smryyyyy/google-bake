@@ -3,6 +3,7 @@
 // 跑法：node tests/extension-mock.test.mjs
 // 覆盖：sessions 恢复语义（tab / window / 兜底 / 降级）+ 右键菜单 upsert/rebuild/勾选态/点击
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 
 /**
  * 造一个贴近真实的 chrome mock。
@@ -15,6 +16,7 @@ import assert from 'node:assert/strict';
 function createChromeMock(options = {}) {
   const {
     storage: seedStorage = {},
+    sync: seedSync = {},
     tabs: seedTabs = [],
     sessions: seedSessions = [],
     menus: seedMenus = [],
@@ -23,6 +25,7 @@ function createChromeMock(options = {}) {
 
   const state = {
     storage: { ...seedStorage },
+    sync: { ...seedSync },
     sessions: [...seedSessions],
     menuItems: new Map(seedMenus.map((m) => [m.id, { ...m }])),
     calls: {
@@ -100,8 +103,26 @@ function createChromeMock(options = {}) {
         }
       },
       sync: {
-        async get() {
-          return {};
+        async get(keys) {
+          const list =
+            keys === undefined
+              ? Object.keys(state.sync)
+              : Array.isArray(keys)
+                ? keys
+                : [keys];
+          const out = {};
+          for (const k of list) {
+            if (Object.prototype.hasOwnProperty.call(state.sync, k)) {
+              out[k] = state.sync[k];
+            }
+          }
+          return out;
+        },
+        async set(items) {
+          Object.assign(state.sync, items);
+        },
+        async remove(key) {
+          delete state.sync[key];
         }
       },
       onChanged: { addListener() {} }
@@ -221,6 +242,7 @@ const {
   MENU_ID_HISTORY,
   MENU_ID_COPY_FIX
 } = await import('../src/background/context-menu.js');
+const { migrateLegacyState } = await import('../src/background/state.js');
 
 const cases = [];
 function test(name, fn) {
@@ -381,14 +403,72 @@ test('12. 点「复制/右键限制解除」勾选 → 写入 copyFixEnabled=tru
 
   await handleMenuClicked({ menuItemId: MENU_ID_COPY_FIX, checked: true });
   assert.equal(mock.__state.storage.copyFixEnabled, true, '勾选后应写入 copyFixEnabled=true');
-  assert.equal(mock.calls.executeScript.length, 1, '勾选后应给普通页面补注入 content script');
+  assert.equal(mock.calls.executeScript.length, 2, '勾选后应给普通页面补注入 MAIN world + ISOLATED world 两个脚本');
   assert.equal(mock.calls.executeScript[0].target.tabId, 1);
-  assert.deepEqual(mock.calls.executeScript[0].files, ['src/content/copy-rightclick.js']);
+  assert.equal(mock.calls.executeScript[0].world, 'MAIN', '核心解除脚本必须注入 MAIN world，否则覆写 preventDefault 对页面脚本无效');
+  assert.deepEqual(mock.calls.executeScript[0].files, ['src/content/unblock-main.js']);
+  assert.equal(mock.calls.executeScript[1].world, undefined, '样式与属性清理脚本留在默认的 ISOLATED world');
+  assert.deepEqual(mock.calls.executeScript[1].files, ['src/content/copy-rightclick.js']);
 
   const injectedBefore = mock.calls.executeScript.length;
   await handleMenuClicked({ menuItemId: MENU_ID_COPY_FIX, checked: false });
   assert.equal(mock.__state.storage.copyFixEnabled, false, '取消勾选后应写入 copyFixEnabled=false');
   assert.equal(mock.calls.executeScript.length, injectedBefore, '取消勾选后不应再补注入');
+});
+
+test('13. local 旧键迁移：新键写入 + local 旧键删除', async () => {
+  const mock = installMock({ storage: { enabled: true } });
+  const migrated = await migrateLegacyState();
+  assert.equal(migrated, true, '应发生迁移');
+  assert.equal(mock.__state.storage.copyFixEnabled, true, '新键应写入');
+  assert.equal('enabled' in mock.__state.storage, false, 'local 旧键必须删除');
+});
+
+test('14. sync 旧键迁移：新键写入 + sync 旧键删除', async () => {
+  const mock = installMock({ sync: { enabled: true } });
+  const migrated = await migrateLegacyState();
+  assert.equal(migrated, true, '应发生迁移');
+  assert.equal(mock.__state.storage.copyFixEnabled, true, '新键应写入');
+  assert.equal('enabled' in mock.__state.sync, false, 'sync 旧键必须删除，否则下次唤醒会用旧值覆盖用户的选择');
+});
+
+test('15. 新键已存在时绝不迁移（用户的选择不能被旧值覆盖）', async () => {
+  const mock = installMock({ storage: { copyFixEnabled: false }, sync: { enabled: true } });
+  const migrated = await migrateLegacyState();
+  assert.equal(migrated, false, '已有新键时不应迁移');
+  assert.equal(mock.__state.storage.copyFixEnabled, false, '用户关掉的状态不能被 sync 里的旧值覆盖回开启');
+  assert.equal('enabled' in mock.__state.sync, true, '不迁移时不应动 sync');
+});
+
+test('16. 开关切换后向普通页面广播 updateState（tabMessages）', async () => {
+  const mock = installMock({
+    storage: { copyFixEnabled: false },
+    tabs: [{ id: 1, url: 'https://example.com/' }]
+  });
+  await handleMenuClicked({ menuItemId: MENU_ID_COPY_FIX, checked: true });
+  assert.equal(mock.calls.tabMessages.length, 1, '应向普通页面发一条 updateState');
+  assert.deepEqual(mock.calls.tabMessages[0].message, { action: 'updateState', copyFixEnabled: true });
+  assert.equal(mock.calls.tabMessages[0].tabId, 1);
+});
+
+test('17. 两个 content 脚本的 STATE_EVENT 字面量必须一致', async () => {
+  const main = await readFile(new URL('../src/content/unblock-main.js', import.meta.url), 'utf8');
+  const iso = await readFile(new URL('../src/content/copy-rightclick.js', import.meta.url), 'utf8');
+  const pick = (s) => (s.match(/const STATE_EVENT = '([^']+)'/) || [])[1];
+  const a = pick(main);
+  const b = pick(iso);
+  assert.ok(a, 'unblock-main.js 应定义 STATE_EVENT');
+  assert.ok(b, 'copy-rightclick.js 应定义 STATE_EVENT');
+  assert.equal(a, b, '事件名不一致会让 MAIN 侧永远收不到状态，用户再也关不掉解除功能');
+});
+
+test('18. MAIN world 脚本必须安全默认关闭', async () => {
+  const main = await readFile(new URL('../src/content/unblock-main.js', import.meta.url), 'utf8');
+  assert.match(
+    main,
+    /let enabled = false;/,
+    'MAIN 侧必须默认关闭：默认开启时，一旦 ISOLATED 注入失败，该页就成了「有补丁、没遥控器」，用户关掉开关也关不掉'
+  );
 });
 
 let failed = 0;

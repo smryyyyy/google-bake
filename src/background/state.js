@@ -43,6 +43,12 @@ export async function hasCopyFixState() {
  * local 里读不到时，再去 sync 空间找老版本留下的 enabled（读不到就保持未启用）。
  */
 export async function migrateLegacyState() {
+  // 新键已经存在就绝不迁移 —— 旧格式状态永远不能覆盖新格式的真相源。
+  // 否则用户手动关掉开关后，每次 service worker 唤醒都会重跑迁移，
+  // 把旧值再写回去，表现为「开关自己弹回开启」。
+  if (await hasCopyFixState()) {
+    return false;
+  }
   let local = {};
   try {
     local = await chrome.storage.local.get(LEGACY_STATE_KEY);
@@ -64,6 +70,9 @@ export async function migrateLegacyState() {
     const sync = await chrome.storage.sync.get(LEGACY_STATE_KEY);
     if (sync && typeof sync[LEGACY_STATE_KEY] === 'boolean') {
       await chrome.storage.local.set({ [STATE_KEY]: sync[LEGACY_STATE_KEY] });
+      // sync 里的旧键必须一并删掉：漏删会导致下次唤醒又走到这里，
+      // 用旧值覆盖用户后来做出的选择（与 local 分支保持对称）。
+      await chrome.storage.sync.remove(LEGACY_STATE_KEY);
       log('已从 sync 空间迁移旧状态：', sync[LEGACY_STATE_KEY]);
       return true;
     }

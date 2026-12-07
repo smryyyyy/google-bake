@@ -1,6 +1,19 @@
-// content.js —— 解除网页的复制限制、恢复右键菜单
-// 由 background.js 补注入，或由 manifest 的 content_scripts 自动注入。
+// copy-rightclick.js —— 解除网页的复制限制、恢复右键菜单（运行在 ISOLATED world）
+// 由 background 补注入，或由 manifest 的 content_scripts 自动注入。
 // 本脚本必须幂等：重复注入时直接跳过，避免重复安装。
+//
+// 【与 MAIN world 的分工】
+//   unblock-main.js（world: "MAIN"）负责核心解除：覆写 Event.prototype.preventDefault，
+//   让它对 contextmenu / copy / cut 等事件静默失效 —— 网站自己的 handler 照常执行，
+//   只是阻止不了浏览器默认行为，所以拖拽上传、粘贴进编辑器、滑块、按钮都不会被破坏。
+//
+//   本脚本负责剩下两件必须留在 ISOLATED world 的事：
+//     1. 注入 user-select 样式，覆盖 CSS 层面的禁选中；
+//     2. 清理页面写回的 on* 内联属性，并用 MutationObserver 持续清理。
+//
+//   这里**不再注册任何 capture 拦截器**：capture 阶段 stopPropagation 会把事件整个切断，
+//   实测 8 类事件上网站自己的 handler 全部收不到事件（8/8），
+//   拖拽上传、粘贴到富文本编辑器、滑块都会失效。
 
 (function () {
   // 幂等标记：已安装过就直接返回
@@ -33,22 +46,24 @@
     'onpaste'
   ];
 
-  // 需要在 capture 阶段拦截的事件：阻止网站自己的 handler 重新禁用功能
-  const BLOCK_EVENTS = [
-    'contextmenu',
-    'copy',
-    'cut',
-    'paste',
-    'select',
-    'selectstart',
-    'mousedown',
-    'dragstart'
-  ];
+  // 与 MAIN world 脚本约定的状态通道（DOM 事件跨 world 可见）
+  const STATE_EVENT = 'copy-fix-state-change';
 
   let styleEl = null;
   let observer = null;
   let enabled = false;
-  const listeners = []; // 已注册的拦截器，关闭时按引用移除
+
+  /**
+   * 把开关状态通知给 MAIN world 的 unblock-main.js。
+   * MAIN world 读不到 chrome.storage，只能靠这个通道。
+   */
+  function notifyMain(next) {
+    try {
+      window.dispatchEvent(new CustomEvent(STATE_EVENT, { detail: !!next }));
+    } catch (e) {
+      // CustomEvent 不可用的极端环境忽略：样式与属性清理仍然生效
+    }
+  }
 
   /**
    * 确保样式元素存在。
@@ -154,15 +169,8 @@
   }
 
   /**
-   * 拦截器：在 capture 阶段阻断事件继续传播，网站自己的 handler 拿不到事件
-   */
-  function blockHandler(e) {
-    e.stopPropagation();
-    e.stopImmediatePropagation();
-  }
-
-  /**
-   * 开启功能：注入样式、清属性、注册拦截器、启动观察器
+   * 开启功能：注入样式、清属性、启动观察器。
+   * 事件层面的解除由 MAIN world 的 unblock-main.js 负责，这里不再注册拦截器。
    */
   function enable() {
     if (enabled) {
@@ -173,15 +181,12 @@
     enabled = true;
     ensureStyle();
     cleanAllElements();
-    for (const type of BLOCK_EVENTS) {
-      document.addEventListener(type, blockHandler, true);
-      listeners.push([type, blockHandler]);
-    }
     startObserver();
   }
 
   /**
-   * 关闭功能：移除样式、断开观察器、注销拦截器，恢复页面初始行为
+   * 关闭功能：移除样式、断开观察器。
+   * 已注册的事件监听器一个都没有 —— 网站行为完全恢复原状。
    */
   function disable() {
     enabled = false;
@@ -189,10 +194,6 @@
       observer.disconnect();
       observer = null;
     }
-    for (const pair of listeners) {
-      document.removeEventListener(pair[0], pair[1], true);
-    }
-    listeners.length = 0;
     removeStyle();
   }
 
@@ -238,7 +239,7 @@
   }
 
   /**
-   * 应用目标状态
+   * 应用目标状态，并同步通知 MAIN world
    */
   function applyState(next) {
     if (next) {
@@ -246,19 +247,23 @@
     } else {
       disable();
     }
+    notifyMain(!!next);
   }
 
   // 初始状态：以 chrome.storage.local 为准。
-  // 但拦截器必须同步装上 —— document_start 阶段页面脚本可能先于 storage 的异步回调执行，
-  // 若等回调回来再装，网站的 oncontextmenu / oncopy 会先跑一遍并把功能重新禁掉。
-  // 所以先同步启用，再异步读状态做校正；读取失败时保持已启用，不主动关闭。
-  enable();
+  // MAIN world 脚本在 document_start 最早执行，那时还读不到真实开关状态，
+  // 所以它乐观地按「开启」处理，这里读到真实状态后立刻纠正。
+  // 之所以可以乐观，是因为「让 preventDefault 失效」完全可逆 —— 纠正成关闭后网站行为完全恢复。
+  //
+  // 样式注入与属性清理必须等确认开启后再做：on* 属性一旦被清空就恢复不了，
+  // 开关明明是关闭的却把网页的内联限制永久解除，是不能接受的。
+  notifyMain(true);
   try {
     chrome.storage.local.get('copyFixEnabled', (data) => {
       applyState(!!(data && data.copyFixEnabled));
     });
   } catch (e) {
-    console.warn('[copy-rightclick-fix] 读取初始状态失败，保持已启用：', e);
+    console.warn('[copy-rightclick-fix] 读取初始状态失败，保持乐观开启：', e);
   }
 
   // 兜底：storage 变化时同步（正常路径由 background 广播 updateState 消息）

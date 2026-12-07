@@ -51,7 +51,7 @@ function enqueueMenuOp(op) {
 // 这里只做「幂等 upsert」（存在则更新、不存在则创建），**绝不 removeAll** ——
 // 否则唤醒原因恰好是「用户点了某个菜单项」时，菜单项会在点击事件派发前被删掉，
 // 表现为「菜单点了没反应」。
-runBootstrap();
+enqueueMenuOp(runBootstrap);
 enqueueMenuOp(ensureMenus);
 enqueueMenuOp(syncMenuCheckedState);
 
@@ -67,12 +67,14 @@ chrome.contextMenus.onClicked.addListener((info) => {
 
 // 安装 / 更新 / Chrome 升级：整体重建一次右键菜单
 chrome.runtime.onInstalled.addListener(() => {
-  runBootstrap();
+  enqueueMenuOp(runBootstrap);
   enqueueMenuOp(rebuildMenus);
+  enqueueMenuOp(syncMenuCheckedState);
 });
 
 // 浏览器启动：整体重建一次右键菜单
 chrome.runtime.onStartup.addListener(() => {
-  runBootstrap();
+  enqueueMenuOp(runBootstrap);
   enqueueMenuOp(rebuildMenus);
+  enqueueMenuOp(syncMenuCheckedState);
 });

@@ -1,6 +1,6 @@
 // copy-fix.js —— 复制/右键限制解除
 // 原 background.js 的 toggleFeature / applyStateToTabs / 图标逻辑迁入，行为保持一致。
-import { getCopyFixEnabled, setCopyFixEnabled } from './state.js';
+import { setCopyFixEnabled } from './state.js';
 import { isRestricted, warn, error } from '../lib/util.js';
 import { syncBadge } from './action.js';
 
@@ -61,30 +61,27 @@ export async function applyStateToTabs(enabled) {
       }
       if (enabled) {
         try {
+          // MAIN world 的核心解除脚本必须带 world: 'MAIN'：
+          // ISOLATED world 有独立的原型链，在那里覆写 Event.prototype.preventDefault
+          // 对页面自己的脚本毫无影响。
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id, allFrames: true },
+            files: ['src/content/unblock-main.js'],
+            world: 'MAIN'
+          });
           await chrome.scripting.executeScript({
             target: { tabId: tab.id, allFrames: true },
             files: ['src/content/copy-rightclick.js']
           });
         } catch (e) {
-          // 标签页正在导航 / 不可注入时忽略
+          // 标签页正在导航 / 不可注入时忽略，但留日志便于排查：
+          // MAIN 注入成功而 ISOLATED 注入失败时，该页会缺少样式与属性清理。
+          warn('补注入 content script 失败：', tab.id, e);
         }
       }
       await sendToTab(tab.id, { action: 'updateState', copyFixEnabled: enabled });
     })
   );
-}
-
-/**
- * 广播状态变化（content script 侧还有 storage.onChanged 兜底）
- */
-function broadcastState(enabled) {
-  try {
-    chrome.runtime.sendMessage({ action: 'stateChanged', copyFixEnabled: enabled }, () => {
-      void chrome.runtime.lastError;
-    });
-  } catch (e) {
-    // 没有接收方时忽略
-  }
 }
 
 /**
@@ -101,15 +98,5 @@ export async function applyCopyFixState(enabled) {
   await updateIcon(next);
   await syncBadge(); // 同步角标：开启显示 ON，关闭清空
   await applyStateToTabs(next);
-  broadcastState(next);
   return next;
-}
-
-/**
- * 切换状态：读 → 取反 → 写回 storage → 更新图标 → 广播给所有标签页
- */
-export async function toggleCopyFix() {
-  const current = await getCopyFixEnabled();
-  const next = await applyCopyFixState(!current);
-  return next === null ? current : next;
 }
