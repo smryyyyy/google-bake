@@ -1,16 +1,18 @@
 // copy-fix.js —— 复制/右键限制解除
 // 原 background.js 的 toggleFeature / applyStateToTabs / 图标逻辑迁入，行为保持一致。
 import { getCopyFixEnabled, setCopyFixEnabled } from './state.js';
-import { ICON_MAIN, isRestricted, warn, error } from '../lib/util.js';
+import { isRestricted, warn, error } from '../lib/util.js';
 import { syncBadge } from './action.js';
 
 /**
- * 更新扩展图标与提示文字。
- * 主图标恒为「回退箭头」（左键功能的语义），开关状态改由 badge 呈现。
+ * 更新扩展图标的提示文字（tooltip）。
+ * 主图标恒为「回退箭头」（左键功能的语义），由 manifest 的 icons / action.default_icon 声明，
+ * 这里不再调 chrome.action.setIcon —— 它在 MV3 service worker 里按相对路径 fetch 扩展资源，
+ * 偶发 Failed to fetch，且一抛错就会把下面的 setTitle 一起跳过，tooltip 停在旧文案。
+ * 开关状态改由 badge 呈现。
  */
 export async function updateIcon(enabled) {
   try {
-    await chrome.action.setIcon({ path: ICON_MAIN });
     await chrome.action.setTitle({
       title: enabled
         ? '复制/右键限制解除：已开启 ｜ 左键恢复上一个关闭的标签页'
